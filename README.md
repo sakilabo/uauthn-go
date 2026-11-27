@@ -97,6 +97,7 @@ One user per line: the UID and the user name, then the optional password hash an
 
 - UID: a 32-bit value unique to each user, generated automatically by the `add` command.
 - User name: an empty second field represents a user without a name. The UID still identifies the record. The standard sign-in flow uses named records.
+- Expiration: add a field such as `expires_at:2030-01-01T00:00:00+09:00`. If the time zone is omitted, as in `expires_at:2030-01-01T00:00:00`, uauthn interprets the value in its local time zone. At the deadline, password sign-in, passkey sign-in, and access with existing sessions are denied for that UID. Omit the field for no fixed expiration. The `expired_sec` session idle timeout still applies.
 - Password: argon2id in the PHC format, the same as Caddy `basic_auth`. Set by the `add` command.
 - Passkey: `passkey:` + credential ID (base64url) + COSE algorithm (`-7`, `-257`, `-8`) + SubjectPublicKeyInfo (base64url). Registered from the login page.
 - Lines starting with `#` are ignored as comments.

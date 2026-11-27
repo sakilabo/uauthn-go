@@ -51,6 +51,8 @@ type passwdLine struct {
 	uid          uint32
 	name         string
 	passwordHash string
+	expiresAt    time.Time
+	expiryText   string
 	fields       []string
 }
 
@@ -82,7 +84,16 @@ func parsePasswd(data []byte) ([]passwdLine, error) {
 			uids[uid] = true
 			l.isUser, l.uid, l.name = true, uid, f[1]
 			for _, v := range f[2:] {
-				if isPasswordHash(v) {
+				if value, ok := strings.CutPrefix(v, "expires_at:"); ok {
+					deadline, err := time.Parse(time.RFC3339, value)
+					if err != nil {
+						deadline, err = time.ParseInLocation("2006-01-02T15:04:05", value, time.Local)
+					}
+					if err != nil {
+						return nil, fmt.Errorf("passwd:%d: invalid expires_at: %w", n+1, err)
+					}
+					l.expiresAt, l.expiryText = deadline, value
+				} else if isPasswordHash(v) {
 					l.passwordHash = v
 				} else if v != "" {
 					l.fields = append(l.fields, v)
@@ -107,6 +118,10 @@ func formatPasswd(lines []passwdLine) []byte {
 			if l.passwordHash != "" {
 				b.WriteByte('\t')
 				b.WriteString(l.passwordHash)
+			}
+			if l.expiryText != "" {
+				b.WriteString("\texpires_at:")
+				b.WriteString(l.expiryText)
 			}
 			for _, field := range l.fields {
 				b.WriteByte('\t')
@@ -204,17 +219,30 @@ func (u *Users) UID(name string) (uint32, bool) {
 }
 
 func (u *Users) Name(uid uint32) (string, bool) {
+	user, ok := u.userByUID(uid)
+	return user.name, ok
+}
+
+func (u *Users) activeName(uid uint32, now time.Time) (string, bool) {
+	user, ok := u.userByUID(uid)
+	if !ok || (user.expiryText != "" && !now.Before(user.expiresAt)) {
+		return "", false
+	}
+	return user.name, true
+}
+
+func (u *Users) userByUID(uid uint32) (passwdLine, bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.load() != nil {
-		return "", false
+		return passwdLine{}, false
 	}
 	for _, l := range u.lines {
 		if l.isUser && l.uid == uid {
-			return l.name, true
+			return l, true
 		}
 	}
-	return "", false
+	return passwdLine{}, false
 }
 
 func (u *Users) VerifyUserPassword(name, password string) (uint32, bool) {

@@ -42,6 +42,7 @@ type Options struct {
 type Server struct {
 	opt        Options
 	challenges challenges
+	now        func() time.Time
 }
 
 func NewServer(opt Options) *Server {
@@ -54,7 +55,7 @@ func NewServer(opt Options) *Server {
 	if opt.Logf == nil {
 		opt.Logf = func(string, ...any) {}
 	}
-	return &Server{opt: opt}
+	return &Server{opt: opt, now: time.Now}
 }
 
 func (s *Server) Prefix() string { return s.opt.Prefix }
@@ -101,7 +102,7 @@ func (s *Server) authenticateUser(r *http.Request) (uint32, string, bool) {
 		return 0, "", false
 	}
 	uid := id.uid()
-	user, ok := s.opt.Users.Name(uid)
+	user, ok := s.opt.Users.activeName(uid, s.now())
 	if !ok || user == "" {
 		return 0, "", false
 	}
@@ -268,6 +269,11 @@ func (s *Server) serveLogin(w http.ResponseWriter, r *http.Request) {
 		uid, user, err = s.verifyPasskeyLogin(r, req)
 	default:
 		err = errors.New("unknown login type")
+	}
+	if err == nil {
+		if _, active := s.opt.Users.activeName(uid, s.now()); !active {
+			err = errors.New("inactive user")
+		}
 	}
 	if err != nil {
 		s.opt.Logf("login failed: type=%s user=%q remote=%s: %v", req.Type, user, r.RemoteAddr, err)

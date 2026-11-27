@@ -139,6 +139,31 @@ func TestUnnamedPasswdRecords(t *testing.T) {
 	}
 }
 
+func TestPasswdExpirationTimeZone(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  time.Time
+	}{
+		{"2030-01-01T00:00:00", time.Date(2030, time.January, 1, 0, 0, 0, 0, time.Local)},
+		{"2030-01-01T00:00:00+09:00", time.Date(2029, time.December, 31, 15, 0, 0, 0, time.UTC)},
+	} {
+		line := "00000001\talice\texpires_at:" + tc.value + "\n"
+		lines, err := parsePasswd([]byte(line))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := lines[0].expiresAt; !got.Equal(tc.want) {
+			t.Fatalf("expires_at %q: got %s, want %s", tc.value, got, tc.want)
+		}
+		if tc.value == "2030-01-01T00:00:00" && lines[0].expiresAt.Location() != time.Local {
+			t.Fatal("expiration without a time zone did not use the local time zone")
+		}
+		if got := string(formatPasswd(lines)); got != line {
+			t.Fatalf("got %q, want %q", got, line)
+		}
+	}
+}
+
 func TestSessionFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.dat")
 	s := NewSessions(FileBackend{Path: path}, time.Hour, t.Logf)
@@ -235,12 +260,33 @@ func (a *authenticator) response(typ, challenge, origin, rpID string) (cdj, ad, 
 }
 
 func TestServerFlow(t *testing.T) {
+	t.Run("no fixed expiry", func(t *testing.T) {
+		testServerFlow(t, false)
+	})
+	t.Run("fixed expiry", func(t *testing.T) {
+		testServerFlow(t, true)
+	})
+}
+
+func testServerFlow(t *testing.T, fixedExpiry bool) {
 	dir := t.TempDir()
-	users := NewUsers(FileBackend{Path: filepath.Join(dir, "passwd")})
+	passwdPath := filepath.Join(dir, "passwd")
+	users := NewUsers(FileBackend{Path: passwdPath})
 	hash, _ := HashPassword("pw")
-	users.SetPassword("alice", hash, false)
-	sessions := NewSessions(nil, time.Hour, t.Logf)
+	now := time.Now()
+	deadline := now.Add(time.Hour).Truncate(time.Second)
+	line := "0000000a\talice\t" + hash
+	if fixedExpiry {
+		line += "\texpires_at:" + deadline.Format(time.RFC3339)
+	}
+	if err := os.WriteFile(passwdPath, []byte(line+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sessionBackend := FileBackend{Path: filepath.Join(dir, "session.dat")}
+	sessions := NewSessions(sessionBackend, time.Hour, t.Logf)
+	defer sessions.Close()
 	srv := NewServer(Options{Prefix: "/uauthn", Expire: time.Hour, Users: users, Sessions: sessions, Logf: t.Logf})
+	srv.now = func() time.Time { return now }
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, _ := srv.StripPrefix(r.URL.Path)
 		srv.Handle(w, r, p)
@@ -275,6 +321,8 @@ func TestServerFlow(t *testing.T) {
 		t.Fatal("cookie not accepted")
 	}
 
+	var passkeyCookie *http.Cookie
+	var lastKey *authenticator
 	for _, alg := range []int{algES256, algRS256, algEdDSA} {
 		a := newAuthenticator(t, alg)
 		var st map[string]any
@@ -293,11 +341,59 @@ func TestServerFlow(t *testing.T) {
 		cdj, ad, sig := a.response("webauthn.get", st["challenge"].(string), origin, "example.test")
 		login := map[string]any{"type": "passkey", "id": b64url.EncodeToString(a.id), "clientDataJSON": b64url.EncodeToString(cdj),
 			"authenticatorData": b64url.EncodeToString(ad), "signature": b64url.EncodeToString(sig)}
-		if w := do("POST", "/uauthn/login", login, nil); w.Code != 200 {
+		w := do("POST", "/uauthn/login", login, nil)
+		if w.Code != 200 {
 			t.Fatalf("passkey login alg %d: %d %s", alg, w.Code, w.Body)
 		}
+		passkeyCookie = w.Result().Cookies()[0]
+		lastKey = a
 		if w := do("POST", "/uauthn/login", login, nil); w.Code != 401 {
 			t.Fatalf("challenge reused for alg %d", alg)
+		}
+	}
+
+	if fixedExpiry {
+		passkeyRequest := httptest.NewRequest("GET", origin+"/", nil)
+		passkeyRequest.AddCookie(passkeyCookie)
+		now = deadline.Add(-time.Nanosecond)
+		if _, ok := srv.Authenticate(r); !ok {
+			t.Fatal("password session rejected before the deadline")
+		}
+		if _, ok := srv.Authenticate(passkeyRequest); !ok {
+			t.Fatal("passkey session rejected before the deadline")
+		}
+		sessions.Close()
+		srv.opt.Sessions = NewSessions(sessionBackend, time.Hour, t.Logf)
+		defer srv.opt.Sessions.Close()
+		if _, ok := srv.Authenticate(r); !ok {
+			t.Fatal("password session was not restored")
+		}
+		now = deadline
+		for _, request := range []*http.Request{r, passkeyRequest} {
+			if _, ok := srv.Authenticate(request); ok {
+				t.Fatal("authenticated session accepted at the deadline")
+			}
+		}
+		if w := do("POST", "/uauthn/login", map[string]string{"type": "password", "username": "alice", "password": "pw"}, nil); w.Code != http.StatusUnauthorized {
+			t.Fatalf("expired password login: %d", w.Code)
+		}
+		var st map[string]any
+		json.Unmarshal(do("GET", "/uauthn/challenge", nil, nil).Body.Bytes(), &st)
+		cdj, ad, sig := lastKey.response("webauthn.get", st["challenge"].(string), origin, "example.test")
+		login := map[string]any{"type": "passkey", "id": b64url.EncodeToString(lastKey.id),
+			"clientDataJSON": b64url.EncodeToString(cdj), "authenticatorData": b64url.EncodeToString(ad),
+			"signature": b64url.EncodeToString(sig)}
+		if w := do("POST", "/uauthn/login", login, nil); w.Code != http.StatusUnauthorized {
+			t.Fatalf("expired passkey login: %d", w.Code)
+		}
+		now = deadline.Add(time.Second)
+		if _, ok := srv.Authenticate(r); ok {
+			t.Fatal("session accepted after the deadline")
+		}
+	} else {
+		now = deadline.Add(time.Second)
+		if _, ok := srv.Authenticate(r); !ok {
+			t.Fatal("session without a fixed deadline was rejected")
 		}
 	}
 
