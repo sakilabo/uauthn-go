@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -23,7 +24,7 @@ const commandUsage = "add [--passwd_file PATH] " + uauthn.AddUsage + " | index "
 
 func init() {
 	caddy.RegisterModule(Handler{})
-	httpcaddyfile.RegisterHandlerDirective("uauthn", parseCaddyfile)
+	httpcaddyfile.RegisterDirective("uauthn", parseCaddyfile)
 	httpcaddyfile.RegisterDirectiveOrder("uauthn", httpcaddyfile.Before, "basic_auth")
 	caddycmd.RegisterCommand(caddycmd.Command{
 		Name:  "uauthn",
@@ -47,6 +48,7 @@ var sessionPool = caddy.NewUsagePool()
 
 type Handler struct {
 	Prefix        string `json:"prefix,omitempty"`
+	MatcherName   string `json:"matcher_name,omitempty"`
 	Domain        string `json:"domain,omitempty"`
 	ExpiredSec    int    `json:"expired_sec,omitempty"`
 	Session       string `json:"session,omitempty"`
@@ -105,6 +107,7 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 	}
 	h.server = uauthn.NewServer(uauthn.Options{
 		Prefix:        h.Prefix,
+		MatcherName:   h.MatcherName,
 		Domain:        h.Domain,
 		Expire:        time.Duration(h.ExpiredSec) * time.Second,
 		Index:         fileOrStorage(h.IndexFile, storage, uauthn.IndexName),
@@ -150,10 +153,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	return next.ServeHTTP(w, r)
 }
 
-func parseCaddyfile(hf httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
+func parseCaddyfile(hf httpcaddyfile.Helper) ([]httpcaddyfile.ConfigValue, error) {
+	if !hf.Next() {
+		return nil, hf.ArgErr()
+	}
 	h := new(Handler)
-	err := h.UnmarshalCaddyfile(hf.Dispenser)
-	return h, err
+	if hf.NextArg() {
+		if name, ok := strings.CutPrefix(hf.Val(), "@"); ok {
+			h.MatcherName = name
+		}
+		hf.Prev()
+	}
+	matcherSet, err := hf.ExtractMatcherSet()
+	if err != nil {
+		return nil, err
+	}
+	if err := h.UnmarshalCaddyfile(hf.Dispenser); err != nil {
+		return nil, err
+	}
+	return hf.NewRoute(matcherSet, h), nil
 }
 
 func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {

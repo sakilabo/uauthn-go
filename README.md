@@ -97,6 +97,7 @@ One user per line: the UID and the user name, then the optional password hash an
 
 - UID: a 32-bit value unique to each user, generated automatically by the `add` command.
 - User name: an empty second field represents a user without a name. The UID still identifies the record. The standard sign-in flow uses named records.
+- Named matchers: list names as comma-separated values, for example `matcher_names:share_a,share_b`. The field can appear anywhere after the first two columns and is written before the expiration. The user's list must contain the exact Caddy named matcher name. Omit the field for no matcher-name restriction.
 - Expiration: add a field such as `expires_at:2030-01-01T00:00:00+09:00`. If the time zone is omitted, as in `expires_at:2030-01-01T00:00:00`, uauthn interprets the value in its local time zone. At the deadline, password sign-in, passkey sign-in, and access with existing sessions are denied for that UID. Omit the field for no fixed expiration. The `expired_sec` session idle timeout still applies.
 - Password: argon2id in the PHC format, the same as Caddy `basic_auth`. Set by the `add` command.
 - Passkey: `passkey:` + credential ID (base64url) + COSE algorithm (`-7`, `-257`, `-8`) + SubjectPublicKeyInfo (base64url). Registered from the login page.
@@ -218,6 +219,8 @@ uauthn uninstall
 `install` registers the service `uauthn` (automatic start, LocalSystem, `listen` with `config`) and the Event Log source `uauthn`; with `--data_dir`, the service uses that directory. It needs administrator rights. `uninstall` stops and removes both. As LocalSystem, `~` is `C:\Windows\System32\config\systemprofile`, so placing `config` and `passwd` next to the executable or giving `--data_dir` is recommended. Without `log_file`, messages are written to the Application log.
 
 ## Caddy module
+
+With a named matcher such as `uauthn @share_a`, uauthn uses `share_a` for comparison with `matcher_names` in `passwd`. Include the login `prefix` in the same matcher.
 
 The module `http.handlers.uauthn` serves the login page and checks the session inside Caddy, without a separate process or `forward_auth`. Its files live in Caddy's storage under `uauthn/`, so there is no file location to manage either.
 

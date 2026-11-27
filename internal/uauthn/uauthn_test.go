@@ -164,6 +164,78 @@ func TestPasswdExpirationTimeZone(t *testing.T) {
 	}
 }
 
+func TestMatcherNames(t *testing.T) {
+	hash, err := HashPassword("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := FileBackend{Path: filepath.Join(t.TempDir(), "passwd")}
+	expiry := "expires_at:2030-01-01T00:00:00Z"
+	matchers := "matcher_names:share_a,share_b"
+	restricted := "00000001\talice\t" + hash
+	unrestricted := "00000002\tbob\t" + hash + "\n"
+	if err := backend.Store([]byte(restricted + "\t" + expiry + "\t" + matchers + "\n" + unrestricted)); err != nil {
+		t.Fatal(err)
+	}
+	users := NewUsers(backend)
+	sessions := NewSessions(nil, time.Hour, t.Logf)
+	t.Cleanup(sessions.Close)
+	server := func(matcherName string) *Server {
+		srv := NewServer(Options{MatcherName: matcherName, Users: users, Sessions: sessions, Expire: time.Hour, Logf: t.Logf})
+		srv.now = func() time.Time { return time.Date(2029, time.January, 1, 0, 0, 0, 0, time.UTC) }
+		return srv
+	}
+	login := func(srv *Server, username string, status int) *http.Cookie {
+		t.Helper()
+		body := fmt.Sprintf(`{"type":"password","username":%q,"password":"pw"}`, username)
+		r := httptest.NewRequest(http.MethodPost, "http://example.test/uauthn/login", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		srv.Handle(w, r, "/login")
+		if w.Code != status {
+			t.Fatalf("login for %s in %q: status %d, want %d", username, srv.opt.MatcherName, w.Code, status)
+		}
+		if status == http.StatusOK {
+			return w.Result().Cookies()[0]
+		}
+		return nil
+	}
+	alice := login(server("share_a"), "alice", http.StatusOK)
+	bob := login(server(""), "bob", http.StatusOK)
+	for _, tc := range []struct {
+		name string
+		ok   bool
+	}{
+		{"share_a", true},
+		{"share_b", true},
+		{"share", false},
+		{"Share_a", false},
+		{"", false},
+	} {
+		srv := server(tc.name)
+		r := httptest.NewRequest(http.MethodGet, "http://example.test/", nil)
+		r.AddCookie(alice)
+		if _, ok := srv.Authenticate(r); ok != tc.ok {
+			t.Fatalf("restricted session in matcher %q: got %v, want %v", tc.name, ok, tc.ok)
+		}
+		r = httptest.NewRequest(http.MethodGet, "http://example.test/", nil)
+		r.AddCookie(bob)
+		if _, ok := srv.Authenticate(r); !ok {
+			t.Fatalf("unrestricted session rejected in matcher %q", tc.name)
+		}
+	}
+	login(server("Share_a"), "alice", http.StatusUnauthorized)
+	if _, err := users.SetPassword("alice", hash, false); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := backend.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := restricted + "\t" + matchers + "\t" + expiry + "\n" + unrestricted; string(saved) != want {
+		t.Fatal("password update did not preserve the matcher list before the expiry")
+	}
+}
+
 func TestSessionFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.dat")
 	s := NewSessions(FileBackend{Path: path}, time.Hour, t.Logf)

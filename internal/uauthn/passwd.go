@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,6 +52,7 @@ type passwdLine struct {
 	uid          uint32
 	name         string
 	passwordHash string
+	matcherNames []string
 	expiresAt    time.Time
 	expiryText   string
 	fields       []string
@@ -84,7 +86,9 @@ func parsePasswd(data []byte) ([]passwdLine, error) {
 			uids[uid] = true
 			l.isUser, l.uid, l.name = true, uid, f[1]
 			for _, v := range f[2:] {
-				if value, ok := strings.CutPrefix(v, "expires_at:"); ok {
+				if value, ok := strings.CutPrefix(v, "matcher_names:"); ok {
+					l.matcherNames = strings.Split(value, ",")
+				} else if value, ok := strings.CutPrefix(v, "expires_at:"); ok {
 					deadline, err := time.Parse(time.RFC3339, value)
 					if err != nil {
 						deadline, err = time.ParseInLocation("2006-01-02T15:04:05", value, time.Local)
@@ -118,6 +122,10 @@ func formatPasswd(lines []passwdLine) []byte {
 			if l.passwordHash != "" {
 				b.WriteByte('\t')
 				b.WriteString(l.passwordHash)
+			}
+			if l.matcherNames != nil {
+				b.WriteString("\tmatcher_names:")
+				b.WriteString(strings.Join(l.matcherNames, ","))
 			}
 			if l.expiryText != "" {
 				b.WriteString("\texpires_at:")
@@ -223,9 +231,12 @@ func (u *Users) Name(uid uint32) (string, bool) {
 	return user.name, ok
 }
 
-func (u *Users) activeName(uid uint32, now time.Time) (string, bool) {
+func (u *Users) activeName(uid uint32, now time.Time, matcherName string) (string, bool) {
 	user, ok := u.userByUID(uid)
 	if !ok || (user.expiryText != "" && !now.Before(user.expiresAt)) {
+		return "", false
+	}
+	if user.matcherNames != nil && (matcherName == "" || !slices.Contains(user.matcherNames, matcherName)) {
 		return "", false
 	}
 	return user.name, true

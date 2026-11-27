@@ -27,6 +27,7 @@ type Logf func(format string, args ...any)
 
 type Options struct {
 	Prefix        string
+	MatcherName   string
 	Domain        string
 	Expire        time.Duration
 	Index         Backend
@@ -102,7 +103,7 @@ func (s *Server) authenticateUser(r *http.Request) (uint32, string, bool) {
 		return 0, "", false
 	}
 	uid := id.uid()
-	user, ok := s.opt.Users.activeName(uid, s.now())
+	user, ok := s.opt.Users.activeName(uid, s.now(), s.opt.MatcherName)
 	if !ok || user == "" {
 		return 0, "", false
 	}
@@ -271,7 +272,7 @@ func (s *Server) serveLogin(w http.ResponseWriter, r *http.Request) {
 		err = errors.New("unknown login type")
 	}
 	if err == nil {
-		if _, active := s.opt.Users.activeName(uid, s.now()); !active {
+		if _, active := s.opt.Users.activeName(uid, s.now(), s.opt.MatcherName); !active {
 			err = errors.New("inactive user")
 		}
 	}
