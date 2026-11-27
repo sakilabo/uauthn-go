@@ -87,19 +87,25 @@ func (s *Server) Handle(w http.ResponseWriter, r *http.Request, path string) {
 }
 
 func (s *Server) Authenticate(r *http.Request) (string, bool) {
+	_, name, ok := s.authenticateUser(r)
+	return name, ok
+}
+
+func (s *Server) authenticateUser(r *http.Request) (uint32, string, bool) {
 	c, err := r.Cookie(CookieName)
 	if err != nil {
-		return "", false
+		return 0, "", false
 	}
 	id, ok := parseSessionValue(c.Value)
 	if !ok {
-		return "", false
+		return 0, "", false
 	}
-	user, ok := s.opt.Users.Name(id.uid())
-	if !ok {
-		return "", false
+	uid := id.uid()
+	user, ok := s.opt.Users.Name(uid)
+	if !ok || user == "" {
+		return 0, "", false
 	}
-	return user, s.opt.Sessions.Check(id, s.opt.Expire)
+	return uid, user, s.opt.Sessions.Check(id, s.opt.Expire)
 }
 
 // A 401 whose body redirects to the login page works with Caddy and Traefik as is, and with nginx via error_page.
@@ -186,8 +192,8 @@ func (s *Server) serveChallenge(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	user, ok := s.Authenticate(r)
-	ch, err := s.challenges.issue(ok, user)
+	uid, user, ok := s.authenticateUser(r)
+	ch, err := s.challenges.issue(ok, uid)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -195,11 +201,10 @@ func (s *Server) serveChallenge(w http.ResponseWriter, r *http.Request) {
 	res := map[string]any{"challenge": ch, "rpId": s.rpID(r), "passkeyPrompt": s.opt.PasskeyPrompt, "title": s.opt.Title}
 	if ok {
 		exclude := []string{}
-		for _, pk := range s.opt.Users.Passkeys(user) {
+		for _, pk := range s.opt.Users.Passkeys(uid) {
 			exclude = append(exclude, b64url.EncodeToString(pk.ID))
 		}
 		res["user"] = user
-		uid, _ := s.opt.Users.UID(user)
 		res["userId"] = userID(uid)
 		res["exclude"] = exclude
 	}
@@ -249,25 +254,23 @@ func (s *Server) serveLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var user string
+	var uid uint32
 	var err error
 	switch req.Type {
 	case "password":
 		user = req.Username
-		if !s.opt.Users.VerifyPassword(user, req.Password) {
+		var matches bool
+		uid, matches = s.opt.Users.VerifyUserPassword(user, req.Password)
+		if !matches {
 			err = errors.New("wrong user name or password")
 		}
 	case "passkey":
-		user, err = s.verifyPasskeyLogin(r, req)
+		uid, user, err = s.verifyPasskeyLogin(r, req)
 	default:
 		err = errors.New("unknown login type")
 	}
 	if err != nil {
 		s.opt.Logf("login failed: type=%s user=%q remote=%s: %v", req.Type, user, r.RemoteAddr, err)
-		writeError(w, http.StatusUnauthorized, "sign-in failed")
-		return
-	}
-	uid, ok := s.opt.Users.UID(user)
-	if !ok {
 		writeError(w, http.StatusUnauthorized, "sign-in failed")
 		return
 	}
@@ -281,27 +284,31 @@ func (s *Server) serveLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"user": user})
 }
 
-func (s *Server) verifyPasskeyLogin(r *http.Request, req *loginRequest) (string, error) {
+func (s *Server) verifyPasskeyLogin(r *http.Request, req *loginRequest) (uint32, string, error) {
 	f, err := decodeFields(req.ID, req.ClientDataJSON, req.AuthenticatorData, req.Signature)
 	if err != nil {
-		return "", errors.New("malformed passkey response")
+		return 0, "", errors.New("malformed passkey response")
 	}
 	id, cdj, ad, sig := f[0], f[1], f[2], f[3]
-	user, pk, ok := s.opt.Users.FindPasskey(id)
+	uid, pk, ok := s.opt.Users.FindPasskey(id)
 	if !ok {
-		return "", errors.New("unknown passkey")
+		return 0, "", errors.New("unknown passkey")
+	}
+	user, ok := s.opt.Users.Name(uid)
+	if !ok || user == "" {
+		return 0, "", errors.New("unknown passkey")
 	}
 	cd, err := parseClientData(cdj, "webauthn.get", s.expectedOrigin(r))
 	if err != nil {
-		return user, err
+		return uid, user, err
 	}
 	if _, ok := s.challenges.take(cd.Challenge, false); !ok {
-		return user, errors.New("unknown or expired challenge")
+		return uid, user, errors.New("unknown or expired challenge")
 	}
 	if err := checkAuthenticatorData(ad, s.rpID(r)); err != nil {
-		return user, err
+		return uid, user, err
 	}
-	return user, verifyAssertion(pk, ad, cdj, sig)
+	return uid, user, verifyAssertion(pk, ad, cdj, sig)
 }
 
 func (s *Server) servePasskey(w http.ResponseWriter, r *http.Request) {
@@ -309,14 +316,14 @@ func (s *Server) servePasskey(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, ok := s.Authenticate(r)
+	uid, user, ok := s.authenticateUser(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "not signed in")
 		return
 	}
-	pk, err := s.verifyRegistration(r, req, user)
+	pk, err := s.verifyRegistration(r, req, uid)
 	if err == nil {
-		err = s.opt.Users.AddPasskey(user, pk)
+		err = s.opt.Users.AddPasskey(uid, pk)
 	}
 	if err != nil {
 		s.opt.Logf("passkey registration failed: user=%q remote=%s: %v", user, r.RemoteAddr, err)
@@ -327,7 +334,7 @@ func (s *Server) servePasskey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"user": user})
 }
 
-func (s *Server) verifyRegistration(r *http.Request, req *loginRequest, user string) (Passkey, error) {
+func (s *Server) verifyRegistration(r *http.Request, req *loginRequest, uid uint32) (Passkey, error) {
 	f, err := decodeFields(req.ID, req.ClientDataJSON, req.AuthenticatorData, req.PublicKey)
 	if err != nil || len(f[0]) == 0 {
 		return Passkey{}, errors.New("malformed registration response")
@@ -337,7 +344,7 @@ func (s *Server) verifyRegistration(r *http.Request, req *loginRequest, user str
 	if err != nil {
 		return pk, err
 	}
-	if u, ok := s.challenges.take(cd.Challenge, true); !ok || u != user {
+	if owner, ok := s.challenges.take(cd.Challenge, true); !ok || owner != uid {
 		return pk, errors.New("unknown or expired challenge")
 	}
 	if err := checkAuthenticatorData(f[2], s.rpID(r)); err != nil {

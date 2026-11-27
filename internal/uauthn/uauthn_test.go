@@ -90,8 +90,8 @@ func TestPasswd(t *testing.T) {
 	if name, ok := u.Name(0x0a); !ok || name != "alice" {
 		t.Fatalf("Name: %q %v", name, ok)
 	}
-	if user, pk, ok := u.FindPasskey([]byte{1, 2, 3}); !ok || user != "alice" || pk.Alg != -7 {
-		t.Fatalf("FindPasskey: %v %v %v", user, pk, ok)
+	if uid, pk, ok := u.FindPasskey([]byte{1, 2, 3}); !ok || uid != 0x0a || pk.Alg != -7 {
+		t.Fatalf("FindPasskey: %08x %v %v", uid, pk, ok)
 	}
 	u.SetPassword("alice", "$argon2id$z", true)
 	got, _ = os.ReadFile(path)
@@ -104,6 +104,38 @@ func TestPasswd(t *testing.T) {
 		if _, err := u.SetPassword("carol", "$argon2id$c", false); err == nil {
 			t.Fatalf("invalid passwd accepted: %q", bad)
 		}
+	}
+}
+
+func TestUnnamedPasswdRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "passwd")
+	initial := "# users\n\n00000000\t\t$argon2id$first\n00000001\t\t$argon2id$second\n"
+	if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	users := NewUsers(FileBackend{Path: path})
+	for _, uid := range []uint32{0, 1} {
+		if name, ok := users.Name(uid); !ok || name != "" {
+			t.Fatalf("Name(%08x): %q, %v", uid, name, ok)
+		}
+	}
+	key := Passkey{ID: []byte{1, 2, 3}, Alg: -7, Key: []byte{4, 5, 6}}
+	if err := users.AddPasskey(1, key); err != nil {
+		t.Fatal(err)
+	}
+	if uid, _, ok := users.FindPasskey(key.ID); !ok || uid != 1 {
+		t.Fatalf("FindPasskey: %08x, %v", uid, ok)
+	}
+	if got := users.Passkeys(0); len(got) != 0 {
+		t.Fatalf("key added to the wrong UID: %v", got)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.TrimSuffix(initial, "\n") + "\t" + key.String() + "\n"
+	if string(saved) != want {
+		t.Fatalf("got %q, want %q", saved, want)
 	}
 }
 

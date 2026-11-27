@@ -10,7 +10,7 @@ const challengeTTL = 10 * time.Minute
 
 type challenge struct {
 	register bool
-	user     string
+	uid      uint32
 	expires  time.Time
 }
 
@@ -19,7 +19,7 @@ type challenges struct {
 	m  map[string]challenge
 }
 
-func (c *challenges) issue(register bool, user string) (string, error) {
+func (c *challenges) issue(register bool, uid uint32) (string, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
@@ -36,20 +36,20 @@ func (c *challenges) issue(register bool, user string) (string, error) {
 			delete(c.m, k)
 		}
 	}
-	c.m[v] = challenge{register: register, user: user, expires: now.Add(challengeTTL)}
+	c.m[v] = challenge{register: register, uid: uid, expires: now.Add(challengeTTL)}
 	return v, nil
 }
 
-func (c *challenges) take(v string, register bool) (string, bool) {
+func (c *challenges) take(v string, register bool) (uint32, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ch, ok := c.m[v]
 	if !ok {
-		return "", false
+		return 0, false
 	}
 	delete(c.m, v)
 	if ch.register != register || time.Now().After(ch.expires) {
-		return "", false
+		return 0, false
 	}
-	return ch.user, true
+	return ch.uid, true
 }

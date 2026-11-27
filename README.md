@@ -89,13 +89,14 @@ index_file =
 
 ### passwd file
 
-One user per line: the UID and the user name, then several credentials separated by tabs. Sign-in succeeds when any one of the credentials matches.
+One user per line: the UID and the user name, then the optional password hash and any passkeys, separated by tabs. A user can have one password and multiple passkeys.
 
 ```
 1a2b3c4d	alice	$argon2id$v=19$m=47104,t=1,p=1$<salt>$<hash>	passkey:<credential ID>:<alg>:<public key>
 ```
 
 - UID: a 32-bit value unique to each user, generated automatically by the `add` command.
+- User name: an empty second field represents a user without a name. The UID still identifies the record. The standard sign-in flow uses named records.
 - Password: argon2id in the PHC format, the same as Caddy `basic_auth`. Set by the `add` command.
 - Passkey: `passkey:` + credential ID (base64url) + COSE algorithm (`-7`, `-257`, `-8`) + SubjectPublicKeyInfo (base64url). Registered from the login page.
 - Lines starting with `#` are ignored as comments.
